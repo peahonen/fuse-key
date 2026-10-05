@@ -173,6 +173,9 @@ stays running until terminal 2 unmounts the filesystem:
 ./build/fuse-key --backing /tmp/fuse-key-backing --mode write --public-key /tmp/fuse-key-example/public.pem -f /tmp/fuse-key-mount
 ```
 
+Add `--power-loss-protection` to enable per-file undo journaling. It is off by
+default; without it, v2 updates keep the faster direct in-place write path.
+
 In terminal 2, create a directory and write a new file. The shell opens the
 redirected file and closes it when `printf` finishes:
 
@@ -199,16 +202,18 @@ The FUSE callbacks in [src/fuse_main.c](src/fuse_main.c) delegate to the core in
    [src/backing.c](src/backing.c) walks directories using descriptors without
    following symlinks and maps `/example/message.txt` to `example/message.txt.enc`.
 2. `impl_create` generates the file encryption key (FEK), wraps it with the
-   configured RSA public key, and signs/serializes the header. It opens the
-   backing file with `openat(O_CREAT | O_EXCL | O_RDWR)`, writes an empty encrypted file
-   (header and commit trailer), and syncs the file and parent directory. The
-   returned handle retains the FEK and backing descriptor in memory.
+   configured RSA public key, and signs/serializes the header. By default it
+   creates the final backing file directly and syncs it. With protection enabled,
+   it writes and syncs a temporary empty encrypted file, renames it into place,
+   and syncs the parent directory. The handle retains the FEK and descriptor.
 3. `printf` writes through `file_write` → `fk_fs_write` → `impl_write` →
-   `fk_snapshot_update` in [src/snapshot.c](src/snapshot.c). The update writes
-   one 50-byte AES-256-GCM record containing the six encrypted bytes of `hello`
-   plus newline, then overwrites the header with length 6 and sequence 2, writes
-   the authenticated trailer, truncates, and fsyncs before publishing state.
-   It uses the same FEK and a fresh nonce.
+   `fk_snapshot_update` in [src/snapshot.c](src/snapshot.c). The default update
+   writes one 50-byte AES-256-GCM record, the header with length 6 and sequence 2,
+   and the authenticated trailer in place, then syncs the file. In protected
+   mode this short append stays buffered until close; close commits it through
+   the undo journal, syncs the updated file, records a durable commit marker,
+   finalizes the length, and removes the journal. It uses the same FEK and a
+   fresh nonce.
 4. On close, FUSE’s `file_flush` → `fk_fs_sync` syncs the backing descriptor;
    `file_release` → `fk_fs_release` → `impl_release` drops the handle. When the
    last dependent handle closes, `node_free` closes the backing descriptor and
@@ -504,11 +509,10 @@ individual GCM tags authenticate block contents.
 
 Reopen checks the exact backing length and header/trailer structure, then
 verifies their MACs when a matching key is available. Blocks authenticate when
-read or consumed by an update. Failed reads expose no partial plaintext.
-Updates overwrite affected records, write the header and trailer, truncate to
-the exact size, and sync before publishing state. Interrupted overwrites can
-leave an unreadable file; there is no snapshot recovery. Authentication does
-not detect replay of older valid encrypted data.
+read or consumed by an update. Failed reads expose no partial plaintext. The
+optional power-loss protection setting uses a per-file undo journal and mount
+recovery; it does not change the v2 data-file layout. Authentication does not
+detect replay of older valid encrypted data.
 
 For example, six plaintext bytes with one RSA-2048 recipient occupy
 `404 + (6 + 44) + 40 = 494` backing bytes. The empty-file structural fixture
@@ -518,8 +522,13 @@ wrapped key and zero MAC demonstrate encoding, not valid authentication.
 ## Verification
 
 CTest includes malformed-input stress (10,000 deterministic mutations), fault
-injection, concurrent writes and append handles, and FUSE callback tests. With
-Python 3, the full build also registers `mounted`, which generates temporary
+injection, process termination during journaled writes, concurrent writes and
+append handles, and FUSE callback tests. Persistence tests verify recovery of
+old and committed contents across overwrite, shrink, extension, and creation.
+They also verify that default mode keeps the backing inode stable and creates
+no journal. Tests do not remove power from a device; protection assumes the
+journaling filesystem and storage stack honor file and directory fsync ordering.
+With Python 3, the full build also registers `mounted`, which generates temporary
 keys and mounts write/read modes with two recipients and an unmatched key.
 It verifies seek I/O, gaps, truncation, metadata, rename/replacement, open-file
 removal, ignored files, permissions, and ciphertext corruption. Missing or
@@ -571,7 +580,16 @@ Linux linker fault-injection tests are omitted on other toolchains.
 
 ## Known limitations
 
-Overwrites are not atomic and interrupted updates may leave files unreadable.
+Power-loss protection is opt-in. It writes old affected encrypted ranges to a
+hidden journal and rewrites those ranges in place, so write volume scales with
+the number of affected blocks. Sequential appends are buffered to a 64 KiB
+block boundary, then committed once; flush, fsync, close, or a non-append update
+also commits a partial block. Reads and stat on open handles include buffered
+bytes. Data still buffered when power fails is lost, so applications that need
+acknowledged writes to survive power loss must call fsync. Journals left by a
+crash are recovered at the next mount, including when protection is disabled
+for that mount. Default mode does not journal updates and can leave a file
+unreadable after an interrupted write.
 Reads stage the requested range in memory before exposing authenticated bytes.
 There is no secure deletion, replay detection, or external freshness state.
 Metadata of files without an available FEK cannot be authenticated.

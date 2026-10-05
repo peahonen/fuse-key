@@ -72,8 +72,10 @@ These are observations from the reviewed source, not inferred device settings:
   the last dependent handle is released. `fsync`, upload completion, rename,
   and unlink do not themselves destroy a live FEK. Read access through a live
   write-mode handle is an intentional feature.
-- [src/snapshot.c](../src/snapshot.c) overwrites affected encrypted records with
-  fresh random nonces. [src/crypto.c](../src/crypto.c) uses AES-256-GCM with
+- [src/snapshot.c](../src/snapshot.c) updates records in place by default.
+  Optional power-loss protection journals old encrypted ranges before writing
+  replacements and recovers them on mount. Changed records use fresh random
+  nonces. [src/crypto.c](../src/crypto.c) uses AES-256-GCM with
   96-bit nonces and 128-bit tags; header/trailer HMACs protect metadata. Temporary
   plaintext/key buffers owned by these routines are cleansed on their normal
   cleanup paths. The caller, FUSE, kernel, and provider own additional buffers.
@@ -272,8 +274,10 @@ The header/trailer do not commit to the exact current ciphertext of every
 block. An older authenticated record with the same UUID, index, and plaintext
 length can remain valid when its generation is no greater than the current
 header sequence. Whole-file rollback is also not detected. These freshness
-limitations, and interrupted-overwrite corruption, primarily affect integrity
-or availability. They do not directly reveal past plaintext without a key or
+limitations, default-mode interrupted writes, and storage or filesystem
+failures outside the optional journal's fsync guarantees primarily affect
+integrity or availability.
+They do not directly reveal past plaintext without a key or
 an additional observable decryption path. Because the user's archive is already
 safe elsewhere, they rank below key and plaintext exposure here. Do not treat
 a successful integrity check as evidence of the newest data or proof of origin:

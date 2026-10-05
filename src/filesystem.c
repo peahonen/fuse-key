@@ -19,12 +19,18 @@ struct fk_fs {
     struct fk_key public_keys[16], private_key;
     size_t public_count;
     int writable;
+    int power_loss_protection;
     struct fk_node *nodes;
 };
 struct fk_handle { struct fk_fs *fs; struct fk_node *node; int flags; int directory_fd; };
 
 static void node_free(struct fk_node *n)
 {
+    if (n->parent_fd>=0) close(n->parent_fd);
+    if (n->pending_append) {
+        OPENSSL_cleanse(n->pending_append,FK_BLOCK_SIZE);
+        free(n->pending_append);
+    }
     close(n->fd); OPENSSL_cleanse(n,sizeof(*n)); free(n);
 }
 static void stamp(struct fk_header *h)
@@ -32,9 +38,27 @@ static void stamp(struct fk_header *h)
     struct timespec now;
     if (clock_gettime(CLOCK_REALTIME,&now)==0) { h->mtime_sec=(int64_t)now.tv_sec; h->mtime_nsec=(uint32_t)now.tv_nsec; }
 }
+static uint64_t logical_size(const struct fk_node *n)
+{ return n->header.size+(uint64_t)n->pending_append_size; }
+
+static int persist_pending_append(struct fk_node *n)
+{
+    if (!n->pending_append_size) return 0;
+    struct fk_header next=n->header;
+    next.size=n->header.size+(uint64_t)n->pending_append_size;
+    stamp(&next);
+    int result=fk_snapshot_update(n,&next,n->pending_append,n->pending_append_size,
+                                  n->header.size,1);
+    if (result) return result;
+    OPENSSL_cleanse(n->pending_append,FK_BLOCK_SIZE);
+    free(n->pending_append); n->pending_append=NULL;
+    n->pending_append_size=0; n->pending_append_offset=0;
+    return 0;
+}
 int fk_fs_init(const struct fk_config *c, struct fk_fs **out)
 {
     if (!c || !out || !c->backing || c->public_count>16 ||
+        (c->power_loss_protection && !c->writable) ||
         (c->writable ? !c->public_count : !c->private_key)) return -EINVAL;
     *out=NULL; struct fk_fs *fs=calloc(1,sizeof(*fs)); if (!fs) return -ENOMEM;
     pthread_mutexattr_t attr;
@@ -45,8 +69,10 @@ int fk_fs_init(const struct fk_config *c, struct fk_fs **out)
     pthread_mutexattr_destroy(&attr);
     if (error) { free(fs); return -error; }
     fs->backing.fd=-1; fs->writable=c->writable;
+    fs->power_loss_protection=c->power_loss_protection;
     int result=fk_backing_init(&fs->backing,c->backing); if (result) goto fail;
     if (flock(fs->backing.fd,LOCK_EX|LOCK_NB)<0) { result=errno==EWOULDBLOCK ? -EBUSY : -errno; goto fail; }
+    result=fk_snapshot_recover(fs->backing.fd); if (result) goto fail;
     for (size_t i=0;i<c->public_count;++i) {
         result=fk_key_load(c->public_keys[i],0,&fs->public_keys[i]); if (result) goto fail;
         ++fs->public_count;
@@ -75,7 +101,7 @@ static int impl_create(struct fk_fs *fs, const char *path, mode_t mode, int flag
     if (fstatat(parent,visible,&collision,AT_SYMLINK_NOFOLLOW)==0 && S_ISDIR(collision.st_mode)) { close(parent); return -EEXIST; }
     struct fk_handle *handle=calloc(1,sizeof(*handle)); struct fk_node *n=calloc(1,sizeof(*n));
     if (!handle || !n) { free(handle); free(n); close(parent); return -ENOMEM; }
-    n->fd=-1; n->header.mode=(uint32_t)mode & 0777u; n->header.sequence=1; stamp(&n->header);
+    n->fd=-1; n->parent_fd=-1; n->header.mode=(uint32_t)mode & 0777u; n->header.sequence=1; stamp(&n->header);
     int result=fk_fek_generate(n->fek);
     if (!result && RAND_bytes(n->header.uuid,16)!=1) result=-EIO;
     if (!result) result=fk_fek_wrap(n->fek,fs->public_keys,fs->public_count,&n->header);
@@ -84,21 +110,33 @@ static int impl_create(struct fk_fs *fs, const char *path, mode_t mode, int flag
     if (!result) result=fk_header_encode(&n->header,data,sizeof(data),&size);
     memcpy(trailer,"FKCOMMIT",8);
     if (!result) result=fk_commit_mac(&n->header,n->fek,trailer+8);
-    if (!result) {
+    char staging_name[33]={0}; int staged=fs->power_loss_protection, published=0;
+    if (!result && fstatat(parent,name,&collision,AT_SYMLINK_NOFOLLOW)==0) result=-EEXIST;
+    else if (!result && errno!=ENOENT) result=-errno;
+    if (!result && staged) {
+        n->fd=fk_snapshot_staging_file(parent,staging_name);
+        if (n->fd<0) { result=n->fd; n->fd=-1; }
+    } else if (!result) {
         n->fd=openat(parent,name,O_CREAT|O_EXCL|O_RDWR|O_NOFOLLOW|O_CLOEXEC,0600);
         if (n->fd<0) result=-errno;
     }
     if (!result) result=fk_snapshot_write_exact(n->fd,data,size,0);
     if (!result) result=fk_snapshot_write_exact(n->fd,trailer,sizeof(trailer),size);
     if (!result && fsync(n->fd)<0) result=-errno;
+    if (!result && staged && renameat(parent,staging_name,parent,name)<0) result=-errno;
+    if (!result) published=!staged;
+    if (!result && staged) published=1;
     if (!result && fsync(parent)<0) result=-errno;
     struct stat st;
     if (!result && fstat(n->fd,&st)<0) result=-errno;
     if (result) {
-        if (n->fd>=0) { unlinkat(parent,name,0); (void)fsync(parent); }
+        if (n->fd>=0 && !published) {
+            unlinkat(parent,staged ? staging_name : name,0); (void)fsync(parent);
+        }
         node_free(n); free(handle); close(parent); return result;
     }
-    close(parent); n->dev=st.st_dev; n->ino=st.st_ino; n->data_offset=size; n->end=size+40; n->refs=1;
+    n->parent_fd=parent; strcpy(n->name,name);
+    n->dev=st.st_dev; n->ino=st.st_ino; n->data_offset=size; n->end=size+40; n->refs=1;
     n->next=fs->nodes; fs->nodes=n; handle->fs=fs; handle->node=n; handle->flags=flags;
     *out=handle; return 0;
 }
@@ -107,6 +145,7 @@ static void impl_release(struct fk_handle *h)
     if (!h) return;
     if (!h->node) { close(h->directory_fd); free(h); return; }
     struct fk_node *n=h->node;
+    if (n->pending_append_size && persist_pending_append(n)) n->failed=1;
     if (--n->refs==0) {
         struct fk_node **at=&h->fs->nodes;
         while (*at!=n) at=&(*at)->next;
@@ -125,13 +164,50 @@ static ssize_t impl_write(struct fk_handle *h, const void *data, size_t size, of
     if ((h->flags&O_ACCMODE)==O_RDONLY) return -EBADF;
     struct fk_node *n=h->node;
     if (n->failed) return -EIO;
-    if (h->flags&O_APPEND) offset=(off_t)n->header.size;
+    uint64_t visible_size=logical_size(n);
+    if (h->flags&O_APPEND) offset=(off_t)visible_size;
     if ((uint64_t)offset>FK_FILE_MAX) return -EFBIG;
     if (size>FK_FILE_MAX-(uint64_t)offset) return -EFBIG;
     if (!size) return 0;
+    /* Keep a sequential protected append in memory until its block is full.
+       The old partial block is then journaled and replaced only once. */
+    if (h->fs->power_loss_protection && (uint64_t)offset==visible_size) {
+        size_t consumed=0;
+        while (consumed<size) {
+            if (!n->pending_append) {
+                n->pending_append=calloc(1,FK_BLOCK_SIZE);
+                if (!n->pending_append) return consumed ? (ssize_t)consumed : -ENOMEM;
+                n->pending_append_offset=n->header.size;
+            }
+            size_t within=(size_t)((n->pending_append_offset+n->pending_append_size)%FK_BLOCK_SIZE);
+            size_t count=FK_BLOCK_SIZE-within;
+            if (count>size-consumed) count=size-consumed;
+            memcpy(n->pending_append+n->pending_append_size,
+                   (const unsigned char *)data+consumed,count);
+            n->pending_append_size+=count; consumed+=count;
+            stamp(&n->header);
+            if ((n->pending_append_offset+n->pending_append_size)%FK_BLOCK_SIZE==0) {
+                struct fk_header next=n->header;
+                next.size=n->pending_append_offset+n->pending_append_size;
+                stamp(&next);
+                int flush_result=fk_snapshot_update(n,&next,n->pending_append,
+                                                    n->pending_append_size,n->header.size,1);
+                if (flush_result) { n->failed=1; return flush_result; }
+                OPENSSL_cleanse(n->pending_append,FK_BLOCK_SIZE);
+                free(n->pending_append); n->pending_append=NULL;
+                n->pending_append_size=0; n->pending_append_offset=0;
+            }
+        }
+        return (ssize_t)size;
+    }
+    if (n->pending_append_size) {
+        int flush_result=persist_pending_append(n);
+        if (flush_result) return flush_result;
+    }
     struct fk_header next=n->header; if ((uint64_t)offset+size>next.size) next.size=(uint64_t)offset+size;
     stamp(&next);
-    int result=fk_snapshot_update(n,&next,data,size,(uint64_t)offset);
+    int result=fk_snapshot_update(n,&next,data,size,(uint64_t)offset,
+                                  h->fs->power_loss_protection);
     return result ? result : (ssize_t)size;
 }
 static ssize_t impl_read(struct fk_handle *h, void *data, size_t size, off_t offset)
@@ -141,17 +217,29 @@ static ssize_t impl_read(struct fk_handle *h, void *data, size_t size, off_t off
     if ((h->flags&O_ACCMODE)==O_WRONLY) return -EBADF;
     struct fk_node *n=h->node;
     if (n->failed) return -EIO;
-    if ((uint64_t)offset>=n->header.size || !size) return 0;
-    if (size>n->header.size-(uint64_t)offset) size=(size_t)(n->header.size-(uint64_t)offset);
+    uint64_t visible=logical_size(n);
+    if ((uint64_t)offset>=visible || !size) return 0;
+    if (size>visible-(uint64_t)offset) size=(size_t)(visible-(uint64_t)offset);
     /* Stage the entire requested range so late authentication failures expose nothing. */
     unsigned char *temporary=malloc(size), plain[FK_BLOCK_SIZE];
     if (!temporary) return -ENOMEM;
+    size_t persisted=(uint64_t)offset>=n->header.size ? 0 : size;
+    if (persisted>n->header.size-(uint64_t)offset)
+        persisted=(size_t)(n->header.size-(uint64_t)offset);
     size_t done=0; int result=0;
-    while (done<size) {
+    while (done<persisted) {
         uint64_t pos=(uint64_t)offset+done; size_t within=(size_t)(pos%FK_BLOCK_SIZE);
-        size_t count=FK_BLOCK_SIZE-within; if (count>size-done) count=size-done;
+        size_t count=FK_BLOCK_SIZE-within; if (count>persisted-done) count=persisted-done;
         result=fk_snapshot_read_block(n,pos/FK_BLOCK_SIZE,plain); if (result) break;
         memcpy(temporary+done,plain+within,count); done+=count;
+    }
+    if (!result && n->pending_append_size) {
+        uint64_t read_start=(uint64_t)offset, read_end=read_start+size;
+        uint64_t pending_start=n->header.size, pending_end=logical_size(n);
+        uint64_t lo=read_start>pending_start ? read_start : pending_start;
+        uint64_t hi=read_end<pending_end ? read_end : pending_end;
+        if (hi>lo) memcpy(temporary+(size_t)(lo-read_start),
+                           n->pending_append+(size_t)(lo-pending_start),(size_t)(hi-lo));
     }
     if (!result) memcpy(data,temporary,size);
     OPENSSL_cleanse(plain,sizeof(plain)); OPENSSL_cleanse(temporary,size); free(temporary);
@@ -176,9 +264,12 @@ static int impl_open(struct fk_fs *fs, const char *path, int flags, struct fk_ha
     else {
         n=calloc(1,sizeof(*n));
         if (!n) { close(fd); free(h); return -ENOMEM; }
-        n->fd=fd;
+        n->fd=fd; n->parent_fd=-1;
         int result=fk_snapshot_load_node(&fs->private_key,fd,n);
         if (result) { node_free(n); free(h); return result; }
+        char name[256]; int parent=fk_backing_parent(&fs->backing,path,1,name);
+        if (parent<0) { node_free(n); free(h); return parent; }
+        n->parent_fd=parent; strcpy(n->name,name);
         n->next=fs->nodes; fs->nodes=n;
     }
     h->fs=fs; h->node=n; h->flags=flags; ++n->refs;
@@ -209,7 +300,7 @@ static int impl_stat(struct fk_fs *fs, const char *path, struct stat *st)
         *st=disk; st->st_mode=S_IFREG | (mode_t)n->header.mode;
         if (result==-ENOKEY) st->st_mode &= ~(mode_t)0444;
         if (!fs->writable) st->st_mode &= ~(mode_t)0222;
-        st->st_size=(off_t)n->header.size;
+        st->st_size=(off_t)logical_size(n);
         st->st_mtim.tv_sec=(time_t)n->header.mtime_sec;
         st->st_mtim.tv_nsec=(long)n->header.mtime_nsec;
         result=0;
@@ -289,6 +380,14 @@ static int entry(struct fk_fs *fs, const char *path, int *parent, char name[256]
     if (!S_ISREG(encrypted.st_mode) || encrypted.st_nlink!=1) return -EPERM;
     *directory=0; return 0;
 }
+static struct fk_node *named_node(struct fk_fs *fs, int parent, const char *name)
+{
+    struct stat st;
+    if (fstatat(parent,name,&st,AT_SYMLINK_NOFOLLOW)<0) return NULL;
+    for (struct fk_node *n=fs->nodes;n;n=n->next)
+        if (n->dev==st.st_dev && n->ino==st.st_ino) return n;
+    return NULL;
+}
 static int impl_unlink(struct fk_fs *fs, const char *path)
 {
     if (!fs) return -EINVAL;
@@ -296,7 +395,10 @@ static int impl_unlink(struct fk_fs *fs, const char *path)
     int parent=-1, directory=0; char name[256];
     int result=entry(fs,path,&parent,name,&directory);
     if (!result && directory) result=-EISDIR;
+    struct fk_node *node=!result ? named_node(fs,parent,name) : NULL;
+    if (!result && node && node->pending_append_size) result=persist_pending_append(node);
     if (!result && unlinkat(parent,name,0)<0) result=-errno;
+    if (!result && node) { close(node->parent_fd); node->parent_fd=-1; node->name[0]=0; }
     if (!result && fsync(parent)<0) result=-errno;
     if (parent>=0) close(parent);
     return result;
@@ -318,7 +420,7 @@ static int impl_rename(struct fk_fs *fs, const char *from, const char *to, unsig
     if (!fs) return -EINVAL;
     if (!fs->writable) return -EROFS;
     if (flags>1) return -EINVAL; /* 1 is RENAME_NOREPLACE. */
-    int source=-1, target=-1, directory=0, target_directory=0;
+    int source=-1, target=-1, directory=0, target_directory=0, moved_parent=-1;
     char oldname[256], newname[256];
     int result=entry(fs,from,&source,oldname,&directory);
     if (result) goto done;
@@ -335,10 +437,28 @@ static int impl_rename(struct fk_fs *fs, const char *from, const char *to, unsig
         if (fstatat(target,newname,&st,AT_SYMLINK_NOFOLLOW)==0) { result=-EEXIST; goto done; }
         if (errno!=ENOENT) { result=-errno; goto done; }
     }
+    struct fk_node *moved=directory ? NULL : named_node(fs,source,oldname);
+    struct fk_node *replaced=(!directory && !exists) ? named_node(fs,target,newname) : NULL;
+    if (moved && moved->pending_append_size) result=persist_pending_append(moved);
+    if (!result && replaced && replaced!=moved && replaced->pending_append_size)
+        result=persist_pending_append(replaced);
+    if (result) goto done;
+    if (moved) {
+        moved_parent=dup(target);
+        if (moved_parent<0) { result=-errno; goto done; }
+    }
     if (renameat(source,oldname,target,newname)<0) result=-errno;
+    if (!result && moved) {
+        close(moved->parent_fd); moved->parent_fd=moved_parent; moved_parent=-1;
+        strcpy(moved->name,newname);
+    }
+    if (!result && replaced && replaced!=moved) {
+        close(replaced->parent_fd); replaced->parent_fd=-1; replaced->name[0]=0;
+    }
     if (!result && fsync(source)<0) result=-errno;
     if (!result && fsync(target)<0) result=-errno;
 done:
+    if (moved_parent>=0) close(moved_parent);
     if (source>=0) close(source);
     if (target>=0) close(target);
     return result;
@@ -355,9 +475,9 @@ static int impl_truncate(struct fk_fs *fs, const char *path, off_t size, struct 
     if (!h->node) result=-EISDIR;
     else if ((h->flags&O_ACCMODE)==O_RDONLY) result=-EBADF;
     else if (h->node->failed) result=-EIO;
-    else if ((uint64_t)size!=h->node->header.size) {
+    else if ((result=persist_pending_append(h->node))==0 && (uint64_t)size!=h->node->header.size) {
         struct fk_header next=h->node->header; next.size=(uint64_t)size; stamp(&next);
-        result=fk_snapshot_update(h->node,&next,NULL,0,0);
+        result=fk_snapshot_update(h->node,&next,NULL,0,0,h->fs->power_loss_protection);
     }
     if (owned) fk_fs_release(h);
     return result;
@@ -367,6 +487,10 @@ static int impl_sync(struct fk_handle *h, int datasync)
 {
     if (!h) return -EINVAL;
     if (h->node && h->node->failed) return -EIO;
+    if (h->node) {
+        int flush_result=persist_pending_append(h->node);
+        if (flush_result) return flush_result;
+    }
     int fd=h->node ? h->node->fd : h->directory_fd;
     int result=datasync && h->node ? fdatasync(fd) : fsync(fd);
     return result<0 ? -errno : 0;
@@ -499,7 +623,7 @@ int fk_fs_handle_stat(struct fk_handle *h, struct stat *st)
     if (!result && h->node) {
         st->st_mode=S_IFREG | (mode_t)h->node->header.mode;
         if (!h->fs->writable) st->st_mode &= ~(mode_t)0222;
-        st->st_size=(off_t)h->node->header.size;
+        st->st_size=(off_t)logical_size(h->node);
         st->st_mtim.tv_sec=(time_t)h->node->header.mtime_sec;
         st->st_mtim.tv_nsec=(long)h->node->header.mtime_nsec;
     }
@@ -512,8 +636,9 @@ int fk_fs_handle_chmod(struct fk_handle *h, mode_t mode)
     pthread_mutex_lock(&h->fs->lock);
     int result=h->fs->writable ? 0 : -EROFS;
     if (!result && h->node) {
+        result=persist_pending_append(h->node);
         struct fk_header next=h->node->header; next.mode=(uint32_t)mode&0777u;
-        result=fk_snapshot_update(h->node,&next,NULL,0,0);
+        if (!result) result=fk_snapshot_update(h->node,&next,NULL,0,0,h->fs->power_loss_protection);
     } else if (!result && (fchmod(h->directory_fd,mode&0777)<0 || fsync(h->directory_fd)<0)) result=-errno;
     pthread_mutex_unlock(&h->fs->lock); return result;
 }
@@ -530,12 +655,14 @@ int fk_fs_handle_utimens(struct fk_handle *h, const struct timespec times[2])
         pthread_mutex_unlock(&h->fs->lock); return result;
     }
     if (!result && h->node->failed) result=-EIO;
+    if (!result) result=persist_pending_append(h->node);
     struct fk_header next=h->node->header;
     if (times[1].tv_nsec==UTIME_NOW) stamp(&next);
     else if (times[1].tv_nsec!=UTIME_OMIT) {
         next.mtime_sec=(int64_t)times[1].tv_sec; next.mtime_nsec=(uint32_t)times[1].tv_nsec;
     }
-    if (!result && times[1].tv_nsec!=UTIME_OMIT) result=fk_snapshot_update(h->node,&next,NULL,0,0);
+    if (!result && times[1].tv_nsec!=UTIME_OMIT)
+        result=fk_snapshot_update(h->node,&next,NULL,0,0,h->fs->power_loss_protection);
     pthread_mutex_unlock(&h->fs->lock); return result;
 }
 

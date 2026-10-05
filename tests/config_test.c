@@ -10,9 +10,10 @@ int main(void)
 {
     /* Build argument arrays directly so parser behavior is independent of shell quoting. */
     struct fk_config c;
-    char *valid[] = {"fk","--backing","/tmp","--mode","write","--public-key","one","--public-key","two","-f","/mnt"};
-    /* Write mode accepts multiple recipients and foreground operation. */
-    CHECK(fk_config_parse(11,valid,&c)==0 && c.public_count==2 && c.writable && c.foreground);
+    char *valid[] = {"fk","--backing","/tmp","--mode","write","--public-key","one","--public-key","two","-f","--power-loss-protection","/mnt"};
+    /* Write mode accepts multiple recipients, foreground operation, and optional journaling. */
+    CHECK(fk_config_parse(12,valid,&c)==0 && c.public_count==2 && c.writable &&
+          c.foreground && c.power_loss_protection);
     /*
      * Every truncated required-argument prefix must fail instead of producing a partial
      * configuration.
@@ -20,7 +21,9 @@ int main(void)
     for (int n=1;n<9;++n) CHECK(fk_config_parse(n,valid,&c)<0);
     /* Read mode requires a private key and must disable mutations. */
     char *read[] = {"fk","--backing","/tmp","--mode","read","--private-key","key","/mnt"};
-    CHECK(fk_config_parse(8,read,&c)==0 && !c.writable);
+    CHECK(fk_config_parse(8,read,&c)==0 && !c.writable && !c.power_loss_protection);
+    char *read_with_protection[]={"fk","--backing","/tmp","--mode","read","--private-key","key","--power-loss-protection","/mnt"};
+    CHECK(fk_config_parse(9,read_with_protection,&c)<0);
     /* Reject unknown modes rather than silently selecting a default. */
     read[4]="bad"; CHECK(fk_config_parse(8,read,&c)<0); read[4]="read";
     /* A public key cannot satisfy read mode because it cannot unwrap an existing FEK. */

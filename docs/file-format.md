@@ -50,23 +50,54 @@ partial record under a different file length.
 
 The trailer is ASCII `FKCOMMIT` (8), then HMAC-SHA256 keyed by FEK over the
 ASCII domain `commit` followed by the complete serialized header (32).
-Updates overwrite only affected blocks, then write the authenticated header and
-trailer, truncate to the exact compact length, and fsync before publishing state.
-Extension rewrites the former partial final block and fills gaps with zeros;
-shrink rewrites a new partial final block and discards trailing records. Metadata
-updates write only the header and trailer. The backing inode remains unchanged.
+By default, updates write affected records, header, trailer, and final length
+directly to the existing inode, then fsync it. This is the faster mode, but an
+interrupted update can leave an unreadable file.
 
-Overwrites are not atomic: interruption can leave an unreadable file. There is
-no rollback or snapshot recovery. A backing write, truncate, or sync failure
-during an update poisons the live node: subsequent reads, mutations (including
-no-op writes/truncates), and sync calls return EIO on all shared handles. The
-initial failing operation reports its I/O error. Closing all handles permits a
-fresh validation on reopen. Reopen requires exact backing length and validates
+The optional `--power-loss-protection` write-mount setting keeps the same v2
+file layout and uses a hidden per-file undo journal in the file's directory.
+The journal stores only old byte ranges that the operation may overwrite: the
+header, trailer locations, and affected block records. The journal and its
+directory entry are synced before the backing file is changed. After writing
+and syncing the new v2 contents, a commit marker is synced to the journal; the
+file is then truncated to its exact compact length and synced before the journal
+is removed and its directory synced. Creation uses a synced temporary empty
+file and rename because there is no old file to journal.
+
+At mount, recovery runs whether or not the option is enabled. An incomplete
+unprepared journal is discarded. A prepared journal without a valid commit
+marker restores the old byte ranges and old file length; a committed journal
+finishes the new length. Recovery is repeatable if power fails during recovery.
+After an operation commits, the sidecar is removed. The protected mode writes
+roughly one journal copy and one replacement for each changed encrypted block,
+plus small metadata, rather than copying the whole file. A shrink journals only
+overwritten ranges; removed tail records are truncated after commit.
+
+The protection guarantee assumes a journaling backing filesystem and storage
+stack that honor file and directory fsync ordering. Tests terminate processes
+at journal and data sync boundaries; they do not physically remove power or
+validate a particular storage controller. An unlinked open file has no durable
+name and therefore cannot be recovered after power loss.
+
+Sequential appends in protected mode are buffered in memory up to the end of
+the current 64 KiB block. A full block is committed once; a partial block is
+committed by flush, fsync, close, or before a non-append update. Reads and stat
+on open handles include buffered bytes. As with ordinary filesystem writes,
+applications that need acknowledged appends to survive power loss must call
+fsync: bytes still in the append buffer are lost on power failure, while the
+last committed encrypted file remains valid. This avoids journaling and
+rewriting a growing partial block for every small append call.
+For a new 1 GiB file with one RSA-2048 recipient and a 12-byte backing basename,
+10,000-byte sequential appends add about 9.6 MiB of journal data (plus filesystem metadata),
+instead of repeatedly saving and rewriting partial block records.
+Reopen requires exact backing length and validates
 the header and trailer MACs when a key is available; blocks authenticate when
 read or consumed by an update. Missing keys return ENOKEY and cannot authenticate
 metadata. Extra tails, short files, and malformed headers/trailers fail with EIO.
 No partial plaintext from failed block authentication is returned.
-An interrupted first creation without a valid header and trailer is invalid.
+Without protection, an interrupted first creation may leave an invalid file.
+With protection, it may leave no file or a complete empty file; a temporary
+creation file is removed at the next mount.
 See README for namespace durability and locking semantics.
 
 Backing-root ownership is exclusive. Names, metadata, sizes, and recipients

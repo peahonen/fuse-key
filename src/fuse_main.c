@@ -116,7 +116,7 @@ int main(int argc, char *argv[])
     };
     struct fk_config config;
     if (fk_config_parse(argc,argv,&config)<0) {
-        fprintf(stderr,"usage: %s --backing DIR --mode write|read [--public-key URI] [--private-key URI] [-f] MOUNT\n",argv[0]);
+        fprintf(stderr,"usage: %s --backing DIR --mode write|read [--public-key URI] [--private-key URI] [--power-loss-protection] [-f] MOUNT\n",argv[0]);
         return 2;
     }
     int result=fk_fs_init(&config,&filesystem);

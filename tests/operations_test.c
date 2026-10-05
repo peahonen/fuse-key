@@ -16,7 +16,8 @@ int main(void)
      */
     struct test_keys keys; test_keys_make(&keys);
     char root[]="/tmp/fk-ops-XXXXXX"; CHECK(mkdtemp(root));
-    struct fk_config c={.backing=root,.writable=1,.public_count=1,.private_key=keys.priv};
+    struct fk_config c={.backing=root,.writable=1,.public_count=1,.private_key=keys.priv,
+                        .power_loss_protection=1};
     c.public_keys[0]=keys.pub;
     struct fk_fs *fs; CHECK(fk_fs_init(&c,&fs)==0);
     /*
@@ -25,7 +26,7 @@ int main(void)
      */
     CHECK(fk_fs_mkdir(fs,"/nested",0700)==0);
     CHECK(fk_fs_mkdir(fs,"/nested/sub",0700)==0);
-    struct fk_handle *h; CHECK(fk_fs_create(fs,"/nested/sub/file",0640,O_RDWR,&h)==0);
+    struct fk_handle *h,*truncated; CHECK(fk_fs_create(fs,"/nested/sub/file",0640,O_RDWR,&h)==0);
     CHECK(fk_fs_write(h,"metadata",8,0)==8);
     CHECK(fk_fs_mkdir(fs,"/nested/sub/file",0700)==-EEXIST);
     /*
@@ -84,6 +85,10 @@ int main(void)
     CHECK(fk_fs_rename(fs,"/nested/sub/file","/nested/renamed",0)==0);
     CHECK(fk_fs_stat(fs,"/nested/sub/file",&st)==-ENOENT);
     CHECK(fk_fs_read(h,output,8,0)==8 && !memcmp(output,"metadata",8));
+    CHECK(fk_fs_write(h,"metadata",8,0)==8);
+    CHECK(fk_fs_open(fs,"/nested/renamed",O_RDONLY,&truncated)==0);
+    CHECK(fk_fs_read(truncated,output,8,0)==8 && !memcmp(output,"metadata",8));
+    fk_fs_release(truncated);
     /*
      * Create an open destination so replacement behavior can be checked against its old
      * inode.
@@ -94,7 +99,6 @@ int main(void)
      * O_TRUNC must immediately expose an empty file through shared handles before data is
      * restored.
      */
-    struct fk_handle *truncated;
     CHECK(fk_fs_open(fs,"/nested/target",O_RDWR|O_TRUNC,&truncated)==0);
     CHECK(fk_fs_read(truncated,output,3,0)==0); fk_fs_release(truncated);
     CHECK(fk_fs_write(replacement,"old",3,0)==3);
@@ -119,7 +123,15 @@ int main(void)
     CHECK(fk_fs_unlink(fs,"/nested/sub")==-EISDIR);
     CHECK(fk_fs_rmdir(fs,"/nested")==-ENOTEMPTY);
     CHECK(fk_fs_rename(fs,"/nested/sub","/nested/moved",0)==0);
-    CHECK(fk_fs_rmdir(fs,"/nested/moved")==0);
+    CHECK(fk_fs_create(fs,"/nested/moved/inside",0600,O_RDWR,&h)==0);
+    CHECK(fk_fs_write(h,"data",4,0)==4);
+    CHECK(fk_fs_rename(fs,"/nested/moved","/nested/again",0)==0);
+    CHECK(fk_fs_write(h,"more",4,0)==4);
+    CHECK(fk_fs_open(fs,"/nested/again/inside",O_RDONLY,&truncated)==0);
+    CHECK(fk_fs_read(truncated,output,4,0)==4 && !memcmp(output,"more",4));
+    fk_fs_release(truncated); fk_fs_release(h);
+    CHECK(fk_fs_unlink(fs,"/nested/again/inside")==0);
+    CHECK(fk_fs_rmdir(fs,"/nested/again")==0);
     CHECK(fk_fs_rmdir(fs,"/nested")==0);
     /* Close the filesystem and remove temporary backing storage and RSA keys. */
     fk_fs_destroy(fs);

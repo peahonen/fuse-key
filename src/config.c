@@ -10,6 +10,7 @@ int fk_config_parse(int argc, char **argv, struct fk_config *c)
         const char *arg = argv[i];
         if (!arg || !*arg) return -EINVAL;
         if (!strcmp(arg, "-f")) { c->foreground = 1; continue; }
+        if (!strcmp(arg,"--power-loss-protection")) { c->power_loss_protection=1; continue; }
         if (arg[0] != '-') {
             if (c->mount) return -EINVAL;
             c->mount = arg; continue;
@@ -32,6 +33,7 @@ int fk_config_parse(int argc, char **argv, struct fk_config *c)
         } else return -EINVAL;
     }
     if (!c->backing || !c->mount || !mode) return -EINVAL;
-    if (c->writable ? !c->public_count : (!c->private_key || c->public_count)) return -EINVAL;
+    if (c->writable ? !c->public_count : (!c->private_key || c->public_count ||
+                                          c->power_loss_protection)) return -EINVAL;
     return 0;
 }
